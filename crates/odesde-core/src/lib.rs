@@ -3,6 +3,7 @@ mod init;
 pub mod linear;
 pub mod sde;
 mod sensitivity;
+pub mod uncertainty;
 pub use init::*;
 use linear::{Linear, Solver};
 pub use sensitivity::*;
@@ -76,13 +77,19 @@ pub struct Stats {
     pub accepted: usize,
     pub rejected: usize,
     pub max_order: usize,
+    pub newton_iterations: usize,
+    pub jacobian_evaluations: usize,
+    pub linear_solves: usize,
+    pub dense_factorizations: usize,
 }
 #[derive(Debug)]
 pub struct Solution {
     pub times: Vec<f64>,
     states: Vec<f64>,
     n: usize,
-    // Each interval stores a polynomial in normalized time, constant term in states.
+    // Radau keeps the five internal values of two consecutive collocation
+    // steps. Other methods store powers of normalized time above degree zero.
+    radau: bool,
     coefficients: Vec<f64>,
     pub stats: Stats,
 }
@@ -101,11 +108,36 @@ impl Solution {
         out.copy_from_slice(self.state(i));
         if t != self.times[i] {
             let z = (t - self.times[i]) / (self.times[i + 1] - self.times[i]);
-            for (v, c) in out
-                .iter_mut()
-                .zip(self.coefficients[i * 5 * self.n..].as_chunks::<5>().0)
-            {
-                *v += z * c.iter().rev().fold(0., |a, b| a * z + b);
+            let coeff = &self.coefficients[i * 5 * self.n..(i + 1) * 5 * self.n];
+            if self.radau {
+                let c = tableau(Method::Radau).1;
+                let nodes = [0., c[0], c[1], 1.];
+                let (u, left, stages, right) = if z < 0.5 {
+                    (2. * z, self.state(i), coeff, &coeff[2 * self.n..])
+                } else {
+                    (
+                        2. * z - 1.,
+                        &coeff[2 * self.n..],
+                        &coeff[3 * self.n..],
+                        self.state(i + 1),
+                    )
+                };
+                let weight = |j| {
+                    (0..4)
+                        .filter(|&k| k != j)
+                        .map(|k| (u - nodes[k]) / (nodes[j] - nodes[k]))
+                        .product::<f64>()
+                };
+                let (a, b, d) = (weight(1), weight(2), weight(3));
+                for (j, v) in out.iter_mut().enumerate() {
+                    let x = left[j];
+                    *v = x
+                        + (a * (stages[j] - x) + b * (stages[self.n + j] - x) + d * (right[j] - x));
+                }
+            } else {
+                for (v, c) in out.iter_mut().zip(coeff.as_chunks::<5>().0) {
+                    *v += z * c.iter().rev().fold(0., |a, b| a * z + b);
+                }
             }
         }
         Ok(())
@@ -155,11 +187,45 @@ impl Solution {
 const G: f64 = 1. - std::f64::consts::FRAC_1_SQRT_2;
 #[inline]
 pub fn ros2_scalar(t: f64, y: f64, h: f64, f: impl Fn(f64, f64) -> f64, jac: f64) -> f64 {
-    let d = 1. - h * G * jac;
-    let k1 = h * f(t, y) / d;
-    let k2 = (h * f(t + h, y + k1) - 2. * h * G * jac * k1) / d;
+    let inverse = (1. - h * G * jac).recip();
+    let k1 = h * f(t, y) * inverse;
+    let k2 = (h * f(t + h, y + k1) - 2. * h * G * jac * k1) * inverse;
     y + 0.5 * (k1 + k2)
 }
+
+/// Fixed-step ROS2 for y' = rate*y + u(t). Eliminate both stages once,
+/// retaining separate weights for forcing at the two ends of each step.
+pub struct AffineRos2 {
+    retain: f64,
+    left: f64,
+    right: f64,
+}
+
+impl AffineRos2 {
+    pub fn new(rate: f64, h: f64) -> Result<Self, Error> {
+        if !rate.is_finite() || !h.is_finite() || h <= 0. {
+            return Err(Error::InvalidInput);
+        }
+        let z = h * rate;
+        let d = 1. - G * z;
+        let right = 0.5 * h / d;
+        let left = right * (1. + (1. - 2. * G) * z / d);
+        let retain = 1. + rate * (left + right);
+        if ![left, right, retain].iter().all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        Ok(Self {
+            retain,
+            left,
+            right,
+        })
+    }
+    #[inline]
+    pub fn step(&self, y: f64, u0: f64, u1: f64) -> f64 {
+        self.retain * y + (self.left * u0 + self.right * u1)
+    }
+}
+
 fn tableau(method: Method) -> ([[f64; 3]; 3], [f64; 3]) {
     if method == Method::Esdirk {
         return (
@@ -203,8 +269,9 @@ enum Backend {
     },
 }
 impl Backend {
-    fn solve(&mut self, a: &mut [f64], b: &mut [f64]) -> bool {
+    fn solve(&mut self, a: &mut [f64], b: &mut [f64], repeat: bool) -> bool {
         match self {
+            Self::Regular(s) if repeat => s.repeat(a, b),
             Self::Regular(s) => s.solve(a, b),
             Self::Sparse { solver, rows, cols } => solver.solve_csr(rows, cols, a, b),
         }
@@ -218,6 +285,8 @@ struct Kernel<'a> {
     m: &'a [f64],
     o: Options,
     solver: Backend,
+    stats: Stats,
+    known: Vec<f64>,
     a: Vec<f64>,
     j: Vec<f64>,
     work: Vec<f64>,
@@ -235,9 +304,17 @@ fn norm(u: &[f64], v: &[f64], scale: &[f64], o: Options) -> f64 {
         .sqrt()
 }
 impl Kernel<'_> {
+    fn linear_step(&mut self, repeat: bool) -> bool {
+        self.stats.linear_solves += 1;
+        if !repeat && self.o.linear != Linear::Krylov {
+            self.stats.dense_factorizations += 1;
+        }
+        self.solver.solve(&mut self.a, &mut self.b, repeat)
+    }
     fn step(&mut self, t: f64, y: &[f64], h: f64, out: &mut [f64]) -> bool {
         let n = y.len();
         if self.o.method == Method::Ros2 {
+            self.stats.jacobian_evaluations += 1;
             if let Some(jac) = self.sparse_jac {
                 jac(t, y, &mut self.j)
             } else {
@@ -250,13 +327,14 @@ impl Kernel<'_> {
                     self.b[i] *= h;
                     for p in self.rows[i]..self.rows[i + 1] {
                         let k = self.cols[p];
-                        self.a[p] = self.m[p] - h * G * self.j[p];
-                        if s == 1 {
+                        if s == 0 {
+                            self.a[p] = self.m[p] - h * G * self.j[p];
+                        } else {
                             self.b[i] -= 2. * h * G * self.j[p] * self.f[k];
                         }
                     }
                 }
-                if !self.solver.solve(&mut self.a, &mut self.b) {
+                if !self.linear_step(s == 1) {
                     return false;
                 }
                 for i in 0..n {
@@ -270,7 +348,28 @@ impl Kernel<'_> {
             }
             return true;
         }
-        let (a, c) = tableau(self.o.method);
+        let (mut a, c) = tableau(self.o.method);
+        if self.o.method == Method::Esdirk {
+            // Known stages contribute to the residual, outside the mass product.
+            self.sys.rhs(t, y, &mut self.known);
+            self.x.copy_from_slice(y);
+            a[0][0] = G;
+            for v in &mut self.known {
+                *v *= G;
+            }
+            if !self.newton(t, h, y, &a, &c[1..2]) {
+                return false;
+            }
+            self.sys.rhs(t + c[1] * h, &self.x, &mut self.f);
+            for (v, f) in self.known.iter_mut().zip(&self.f) {
+                *v = a[2][0] / G * *v + a[2][1] * f;
+            }
+            if !self.newton(t, h, y, &a, &c[2..]) {
+                return false;
+            }
+            out.copy_from_slice(&self.x);
+            return true;
+        }
         for x in self.x.chunks_mut(n) {
             x.copy_from_slice(y)
         }
@@ -284,12 +383,14 @@ impl Kernel<'_> {
         let n = y.len();
         let dim = n * c.len();
         for _ in 0..12 {
+            self.stats.newton_iterations += 1;
             for (s, &node) in c.iter().enumerate() {
                 let x = &self.x[s * n..(s + 1) * n];
                 self.sys
                     .rhs(t + node * h, x, &mut self.f[s * n..(s + 1) * n]);
                 let nz = self.m.len();
                 let block = &mut self.j[s * nz..(s + 1) * nz];
+                self.stats.jacobian_evaluations += 1;
                 if let Some(jac) = self.sparse_jac {
                     jac(t + node * h, x, block)
                 } else {
@@ -301,7 +402,11 @@ impl Kernel<'_> {
                 let r = row / n;
                 let i = row % n;
                 let range = self.rows[i]..self.rows[i + 1];
-                let mut b = 0.;
+                let mut b = if self.o.method == Method::Esdirk {
+                    h * self.known[i]
+                } else {
+                    0.
+                };
                 for p in range.clone() {
                     let k = self.cols[p];
                     b += self.m[p] * (y[k] - self.x[r * n + k]);
@@ -317,7 +422,7 @@ impl Kernel<'_> {
                 }
                 self.b[row] = b;
             }
-            if !self.solver.solve(&mut self.a, &mut self.b) {
+            if !self.linear_step(false) {
                 return false;
             }
             let mut err = 0f64;
@@ -354,11 +459,18 @@ fn basis(nodes: &[f64], k: usize) -> [f64; 6] {
 }
 fn polynomial<'a>(nodes: &[f64], values: impl Fn(usize) -> &'a [f64], out: &mut [f64]) {
     out.fill(0.);
+    let start = values(nodes.iter().position(|&z| z == 0.).unwrap());
     for k in 0..nodes.len() {
         let a = basis(nodes, k);
-        for (c, v) in out.as_chunks_mut::<5>().0.iter_mut().zip(values(k)) {
+        for ((c, v), base) in out
+            .as_chunks_mut::<5>()
+            .0
+            .iter_mut()
+            .zip(values(k))
+            .zip(start)
+        {
             for j in 0..5 {
-                c[j] += v * a[j + 1]
+                c[j] += (v - base) * a[j + 1]
             }
         }
     }
@@ -438,12 +550,13 @@ fn integrate(
     let mut sol = Solution {
         times: vec![t0],
         states: y0.to_vec(),
+        radau: o.method == Method::Radau,
         coefficients: vec![],
         stats: Stats::default(),
         n,
     };
     let dim = match o.method {
-        Method::Radau | Method::Esdirk => 3 * n,
+        Method::Radau => 3 * n,
         _ => n,
     };
     let stages = dim / n;
@@ -487,6 +600,8 @@ fn integrate(
         cols,
         sparse_jac,
         solver,
+        stats: Stats::default(),
+        known: vec![0.; n],
         sys,
         m,
         o,
@@ -514,11 +629,11 @@ fn integrate(
         h = h.min(o.max_step).min(end - t);
         let stop = if h == end - t { end } else { t + h };
         h = stop - t;
-        if t + h / 2. == t || stop <= t {
+        if t + h / 2. == t || t + h / 2. == stop || stop <= t {
             return Err(Error::StepUnderflow);
         }
         let y = sol.last();
-        let idx = sol.stats.accepted;
+        let idx = k.stats.accepted;
         let mut nodes = [0.; 6];
         let p = match o.method {
             Method::Bdf => order,
@@ -532,28 +647,28 @@ fn integrate(
                 *node = (sol.times[idx + 1 - j] - t) / h;
             }
             let alpha = (1..=order).map(|i| 1. / (1. - nodes[i])).sum::<f64>();
-            base.fill(0.);
-            for j in 1..=order {
+            base.copy_from_slice(y);
+            for j in 2..=order {
                 let mut d = 1. / (nodes[j] - 1.);
                 for l in 1..=order {
                     if j != l {
                         d *= (1. - nodes[l]) / (nodes[j] - nodes[l])
                     }
                 }
-                for (v, x) in base.iter_mut().zip(sol.state(idx + 1 - j)) {
-                    *v -= d * x / alpha;
+                for ((v, x), cur) in base.iter_mut().zip(sol.state(idx + 1 - j)).zip(y) {
+                    *v -= d * (x - cur) / alpha;
                 }
             }
-            pred.fill(0.);
+            pred.copy_from_slice(y);
             let mut old = [0.; 6];
             let count = (order + 1).min(idx + 1);
             for (j, node) in old.iter_mut().enumerate().take(count) {
                 *node = (sol.times[idx - j] - t) / h;
             }
-            for j in 0..count {
+            for j in 1..count {
                 let w = basis(&old[..count], j).iter().sum::<f64>();
-                for (v, x) in pred.iter_mut().zip(sol.state(idx - j)) {
-                    *v += w * x
+                for ((v, x), cur) in pred.iter_mut().zip(sol.state(idx - j)).zip(y) {
+                    *v += w * (x - cur)
                 }
             }
             k.x.copy_from_slice(&pred);
@@ -576,15 +691,19 @@ fn integrate(
                         f64::INFINITY
                     }
                 } else {
-                    norm(&next, &pred, y, o) / (alpha * (1. - old[order]))
+                    norm(&next, &pred, y, o) / (1. + alpha * (1. - old[order]))
                 }
             }
-        } else if k.step(t, y, h, &mut full)
-            && k.step(t, y, h / 2., &mut mid)
-            && k.step(t + h / 2., &mid, h / 2., &mut next)
-        {
-            // Stiff order reduction can invalidate the nominal Richardson divisor.
-            norm(&next, &full, y, o) / 3.
+        } else if k.step(t, y, h, &mut full) && k.step(t, y, h / 2., &mut mid) {
+            if sol.radau {
+                coeff[..3 * n].copy_from_slice(&k.x);
+            }
+            if k.step(t + h / 2., &mid, h / 2., &mut next) {
+                // Stiff order reduction can invalidate the nominal Richardson divisor.
+                norm(&next, &full, y, o) / 3.
+            } else {
+                f64::INFINITY
+            }
         } else {
             f64::INFINITY
         };
@@ -607,18 +726,8 @@ fn integrate(
                     },
                     &mut coeff,
                 );
-            } else if o.method == Method::Radau {
-                let c = tableau(Method::Radau).1;
-                polynomial(
-                    &[0., 0.5, 0.5 + 0.5 * c[1], 1.],
-                    |j| match j {
-                        0 => y,
-                        1 => &mid,
-                        2 => &k.x[n..2 * n],
-                        _ => &next,
-                    },
-                    &mut coeff,
-                );
+            } else if sol.radau {
+                coeff[3 * n..].copy_from_slice(&k.x[..2 * n]);
             } else {
                 polynomial(
                     &[0., 0.5, 1.],
@@ -633,10 +742,11 @@ fn integrate(
             sol.coefficients.extend_from_slice(&coeff);
             sol.states.extend_from_slice(&next);
             sol.times.push(stop);
-            sol.stats.accepted += 1;
-            sol.stats.max_order = sol.stats.max_order.max(p);
+            k.stats.accepted += 1;
+            k.stats.max_order = k.stats.max_order.max(p);
             t = stop;
             if t == end {
+                sol.stats = k.stats;
                 return Ok(sol);
             }
             streak += 1;
@@ -646,7 +756,7 @@ fn integrate(
                 factor = factor.min(1.2);
             }
         } else {
-            sol.stats.rejected += 1;
+            k.stats.rejected += 1;
             streak = 0;
             factor = factor.min(0.7);
             if order > 1 && err > 4. {
@@ -683,6 +793,54 @@ impl ModalRos2 {
         for (value, factor) in state.iter_mut().zip(&self.factors) {
             *value *= factor;
         }
+    }
+}
+
+/// Fixed-step ROS2 for K independent filters x' = (u - x)/tau driven by
+/// a common piecewise constant signal. Each observation spans one step.
+pub struct Relaxation<const K: usize> {
+    retain: [f64; K],
+    gain: [f64; K],
+}
+
+impl<const K: usize> Relaxation<K> {
+    pub fn new(tau: [f64; K], h: f64) -> Result<Self, Error> {
+        if K == 0 || h <= 0. || !h.is_finite() || tau.iter().any(|&x| x <= 0. || !x.is_finite()) {
+            return Err(Error::InvalidInput);
+        }
+        // Compute the response to a unit input directly to avoid cancellation
+        // when h/tau is small. Scale large arguments before multiplication.
+        let gain = tau.map(|t| {
+            let z = h / t;
+            let q = if z <= 1. {
+                z / (1. + G * z)
+            } else {
+                1. / (t / h + G)
+            };
+            q * (1. - (0.5 - G) * q)
+        });
+        Ok(Self {
+            retain: gain.map(|g| 1. - g),
+            gain,
+        })
+    }
+
+    /// Return the terminal states and sums of the post-step states.
+    pub fn run(&self, signal: &[f64], mut state: [f64; K]) -> Result<([f64; K], [f64; K]), Error> {
+        if signal.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        let mut total = [0.; K];
+        for &u in signal {
+            for j in 0..K {
+                state[j] = state[j].mul_add(self.retain[j], self.gain[j] * u);
+                total[j] += state[j];
+            }
+        }
+        if !state.iter().chain(&total).all(|v| v.is_finite()) {
+            return Err(Error::NonFinite);
+        }
+        Ok((state, total))
     }
 }
 

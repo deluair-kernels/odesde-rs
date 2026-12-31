@@ -3,6 +3,8 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Linear {
     Dense,
+    /// Column-pivoted Householder QR. Reject numerically rank-deficient steps.
+    PivotedQr,
     Krylov,
 }
 
@@ -10,6 +12,8 @@ pub enum Linear {
 /// use [Gmres] directly to avoid reserving dense conversion buffers.
 pub struct Solver {
     n: usize,
+    pivots: Vec<usize>,
+    qr: Option<Qr>,
     sparse: Option<Box<Conversion>>,
 }
 
@@ -31,7 +35,29 @@ impl Solver {
                 gmres: Gmres::new(n),
             })
         });
-        Self { n, sparse }
+        Self {
+            n,
+            pivots: vec![0; n],
+            qr: (method == Linear::PivotedQr).then(|| Qr {
+                tau: vec![0.; n],
+                work: vec![0.; n],
+                rank: 0,
+            }),
+            sparse,
+        }
+    }
+
+    /// Numerical rank of the last matrix factored with PivotedQr.
+    pub fn rank(&self) -> Option<usize> {
+        self.qr.as_ref().map(|q| q.rank)
+    }
+
+    pub(crate) fn repeat(&mut self, a: &[f64], b: &mut [f64]) -> bool {
+        match &mut self.sparse {
+            Some(s) => s.gmres.solve_csr(&s.offsets, &s.columns, &s.values, b),
+            None if self.qr.is_some() => self.qr.as_mut().unwrap().apply(a, &self.pivots, b),
+            None => substitute(a, &self.pivots, b),
+        }
     }
 
     /// Solve A x = b, overwriting b with x. Both inputs may be destroyed on
@@ -41,8 +67,13 @@ impl Solver {
         if a.len() != n * n || b.len() != n || !b.iter().all(|v| v.is_finite()) {
             return false;
         }
+        if let Some(qr) = &mut self.qr {
+            return qr.factor(a, &mut self.pivots) && qr.apply(a, &self.pivots, b);
+        }
         let Some(s) = &mut self.sparse else {
-            return a.iter().all(|v| v.is_finite()) && eliminate(a, b);
+            return a.iter().all(|v| v.is_finite())
+                && factor(a, &mut self.pivots)
+                && substitute(a, &self.pivots, b);
         };
         s.columns.clear();
         s.values.clear();
@@ -59,8 +90,91 @@ impl Solver {
     }
 }
 
-fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
-    let n = b.len();
+struct Qr {
+    tau: Vec<f64>,
+    work: Vec<f64>,
+    rank: usize,
+}
+
+impl Qr {
+    // R above the diagonal, Householder vectors with implicit leading 1 below.
+    fn factor(&mut self, a: &mut [f64], permutation: &mut [usize]) -> bool {
+        self.rank = 0;
+        if !a.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let n = permutation.len();
+        for (i, v) in permutation.iter_mut().enumerate() {
+            *v = i;
+        }
+        let mut cutoff = 0.;
+        for k in 0..n {
+            let mut largest = 0.;
+            let mut pivot = k;
+            for j in k..n {
+                let length = a[k * n + j..]
+                    .iter()
+                    .step_by(n)
+                    .fold(0_f64, |s, x| s.hypot(*x));
+                if length > largest {
+                    largest = length;
+                    pivot = j;
+                }
+            }
+            if k == 0 {
+                cutoff = (n as f64 * f64::EPSILON) * largest;
+            }
+            if largest <= cutoff || !largest.is_finite() {
+                return false;
+            }
+            permutation.swap(pivot, k);
+            for row in a.chunks_exact_mut(n) {
+                row.swap(pivot, k);
+            }
+            let diag = k * n + k;
+            let beta = -largest.copysign(a[diag]);
+            let tau = 1. - a[diag] / beta;
+            self.tau[k] = tau;
+            a[diag] = beta;
+            for i in k + 1..n {
+                a[i * n + k] = -(a[i * n + k] / beta) / tau;
+            }
+            for j in k + 1..n {
+                let projection = tau
+                    * (a[k * n + j] + (k + 1..n).map(|i| a[i * n + k] * a[i * n + j]).sum::<f64>());
+                a[k * n + j] -= projection;
+                for i in k + 1..n {
+                    a[i * n + j] -= projection * a[i * n + k];
+                }
+            }
+            self.rank += 1;
+        }
+        true
+    }
+
+    fn apply(&mut self, a: &[f64], permutation: &[usize], b: &mut [f64]) -> bool {
+        let n = b.len();
+        for k in 0..n {
+            let projection =
+                self.tau[k] * (b[k] + (k + 1..n).map(|i| a[i * n + k] * b[i]).sum::<f64>());
+            b[k] -= projection;
+            for i in k + 1..n {
+                b[i] -= projection * a[i * n + k];
+            }
+        }
+        for k in (0..n).rev() {
+            let row = &a[k * n + k..(k + 1) * n];
+            self.work[k] = (b[k] - dot(&row[1..], &self.work[k + 1..])) / row[0];
+        }
+        for k in 0..n {
+            b[permutation[k]] = self.work[k];
+        }
+        b.iter().all(|v| v.is_finite())
+    }
+}
+
+fn factor(a: &mut [f64], pivots: &mut [usize]) -> bool {
+    let n = pivots.len();
     for k in 0..n {
         let mut p = k;
         for i in k + 1..n {
@@ -68,19 +182,18 @@ fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
                 p = i;
             }
         }
+        pivots[k] = p;
         if p != k {
-            for j in k..n {
+            for j in 0..n {
                 a.swap(p * n + j, k * n + j);
             }
-            b.swap(p, k);
         }
         let (head, tail) = a.split_at_mut((k + 1) * n);
         let pivot = &head[k * n + k..];
         if pivot[0] == 0.0 || !pivot[0].is_finite() {
             return false;
         }
-        let rhs = b[k];
-        for (row, r) in tail.chunks_exact_mut(n).zip(&mut b[k + 1..]) {
+        for row in tail.chunks_exact_mut(n) {
             if row[k] == 0.0 {
                 continue;
             }
@@ -88,8 +201,19 @@ fn eliminate(a: &mut [f64], b: &mut [f64]) -> bool {
             for (entry, &v) in row[k + 1..].iter_mut().zip(&pivot[1..]) {
                 *entry -= factor * v;
             }
-            *r -= factor * rhs;
+            row[k] = factor;
         }
+    }
+    true
+}
+
+fn substitute(a: &[f64], pivots: &[usize], b: &mut [f64]) -> bool {
+    let n = b.len();
+    for (k, &p) in pivots.iter().enumerate() {
+        b.swap(k, p);
+    }
+    for k in 0..n {
+        b[k] -= dot(&a[k * n..k * n + k], &b[..k]);
     }
     for k in (0..n).rev() {
         let row = &a[k * n + k..(k + 1) * n];

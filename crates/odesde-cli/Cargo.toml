@@ -8,3 +8,5 @@ repository.workspace = true
 
 [dependencies]
 odesde-core = { path = "../odesde-core" }
+csv = "1.4"
+serde_json = { version = "1", features = ["float_roundtrip"] }

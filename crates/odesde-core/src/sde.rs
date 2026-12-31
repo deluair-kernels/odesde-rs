@@ -70,7 +70,7 @@ impl Noise {
         r * c
     }
 }
-fn mix(mut x: u64) -> u64 {
+pub(crate) fn mix(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
     x ^ (x >> 31)
@@ -149,9 +149,9 @@ fn backward<const N: usize, const M: usize>(
     for _ in 0..16 {
         let a = model.drift(t, &x);
         let mut r: [f64; N] = from_fn(|i| rhs[i] - x[i] + h * a[i]);
-        if (0..N)
-            .all(|i| r[i].abs() <= 1e-12 * (1. + rhs[i].abs() + x[i].abs()) && r[i].is_finite())
-        {
+        if (0..N).all(|i| {
+            r[i].abs() <= 1e-12 * (1. + rhs[i].abs()) + 1e-12 * x[i].abs() && r[i].is_finite()
+        }) {
             return Some(x);
         }
         let mut mat = [[0.; N]; N];
@@ -208,6 +208,10 @@ fn simulate<const N: usize, const M: usize>(
     };
     for step in 0..cfg.steps {
         let t = cfg.t0 + h * step as f64;
+        let next = cfg.t0 + h * (step + 1) as f64;
+        if next <= t {
+            return Err(Error::InvalidConfig);
+        }
         let dw: [f64; M] = from_fn(|_| root * rng.normal());
         y = if cfg.method == Method::Sriw1 {
             sriw1(model, y, t, h, dw[0], root * rng.normal())
@@ -222,7 +226,7 @@ fn simulate<const N: usize, const M: usize>(
                 }
             }
             if cfg.method == Method::DriftImplicitMilstein {
-                backward(model, rhs, t + h, h).ok_or(Error::NewtonFailure { path, step })?
+                backward(model, rhs, next, h).ok_or(Error::NewtonFailure { path, step })?
             } else {
                 let drift = model.drift(t, &y);
                 from_fn(|i| rhs[i] + h * drift[i])
@@ -259,7 +263,10 @@ pub fn ensemble<const N: usize, const M: usize>(
         return Err(Error::InvalidConfig);
     }
     let mut out = vec![[0.; N]; cfg.paths];
-    let chunk = cfg.paths.div_ceil(cfg.threads);
+    let workers = cfg
+        .threads
+        .min(std::thread::available_parallelism().map_or(1, usize::from));
+    let chunk = cfg.paths.div_ceil(workers);
     let fill = |first: usize, values: &mut [[f64; N]]| -> Result<(), Error> {
         for (i, v) in values.iter_mut().enumerate() {
             *v = simulate(model, initial, cfg, first + i)?
